@@ -1,81 +1,72 @@
-from pathlib import Path
+from __future__ import annotations
+
+import argparse
 import csv
-from PIL import Image, UnidentifiedImageError
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-
-DATASET_ROOT = ROOT / "dataset_source"
-OUTPUT_CSV = ROOT / "data" / "labels.csv"
-
-CLASS_FOLDERS = {
-    "real": "REAL",
-    "ai_generated": "AI_GENERATED",
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+CLASS_NAMES = {
+    "real": "real",
+    "ai_generated": "ai_generated",
 }
-
-IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".webp",
-    ".bmp", ".tif", ".tiff"
-}
-
 
 def main():
-    OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(
+        description="Create a CSV index from raw/real and raw/ai_generated."
+    )
+    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    parser.add_argument("--output", type=Path, default=Path("data/labels.csv"))
+    args = parser.parse_args()
+
+    raw_dir = args.raw_dir.expanduser().resolve()
+    if not raw_dir.is_dir():
+        raise FileNotFoundError(f"Raw dataset folder not found: {raw_dir}")
 
     rows = []
-    unreadable = []
+    counts = {name: 0 for name in CLASS_NAMES.values()}
+    missing = []
 
-    for folder_name, label in CLASS_FOLDERS.items():
-        class_folder = DATASET_ROOT / folder_name
-
-        if not class_folder.exists():
-            print(f"WARNING: Folder not found: {class_folder}")
+    # Case-insensitive directory matching, but the preferred names are real/ai_generated.
+    child_dirs = {p.name.lower(): p for p in raw_dir.iterdir() if p.is_dir()}
+    for folder_name, label in CLASS_NAMES.items():
+        folder = child_dirs.get(folder_name)
+        if folder is None:
+            missing.append(folder_name)
             continue
 
-        for image_path in class_folder.rglob("*"):
-            if not image_path.is_file():
-                continue
-
-            if image_path.suffix.lower() not in IMAGE_EXTENSIONS:
-                continue
-
-            try:
-                with Image.open(image_path) as image:
-                    image.verify()
-
+        for path in sorted(folder.rglob("*")):
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
                 rows.append({
-                    "filename": image_path.name,
+                    "filename": path.name,
                     "label": label,
-                    "path": str(image_path.resolve())
+                    "path": str(path.resolve()),
+                    "source_dataset": path.parent.name,
+                    "source_folder": str(path.parent.resolve()),
                 })
+                counts[label] += 1
 
-            except (OSError, UnidentifiedImageError, ValueError) as exc:
-                unreadable.append((str(image_path), str(exc)))
+    if missing:
+        raise FileNotFoundError(
+            f"Missing class folder(s) under {raw_dir}: {', '.join(missing)}. "
+            "Expected real/ and ai_generated/."
+        )
 
-    rows.sort(key=lambda row: row["path"].lower())
+    if not rows:
+        raise RuntimeError(f"No supported image files found under {raw_dir}")
 
-    with OUTPUT_CSV.open("w", newline="", encoding="utf-8") as file:
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(
-            file,
-            fieldnames=["filename", "label", "path"]
+            f,
+            fieldnames=["filename", "label", "path", "source_dataset", "source_folder"],
         )
         writer.writeheader()
         writer.writerows(rows)
 
-    real_count = sum(row["label"] == "REAL" for row in rows)
-    ai_count = sum(row["label"] == "AI_GENERATED" for row in rows)
-
-    print("\nDataset label generation complete.")
-    print(f"REAL images:       {real_count}")
-    print(f"AI_GENERATED:      {ai_count}")
-    print(f"Total valid images: {len(rows)}")
-    print(f"Unreadable images:  {len(unreadable)}")
-    print(f"CSV saved to:       {OUTPUT_CSV}")
-
-    if unreadable:
-        print("\nFirst 20 unreadable images:")
-        for path, error in unreadable[:20]:
-            print(path, "=>", error)
-
+    print(f"CSV created: {args.output.resolve()}")
+    print(f"REAL: {counts['real']:,}")
+    print(f"AI_GENERATED: {counts['ai_generated']:,}")
+    print(f"TOTAL: {len(rows):,}")
 
 if __name__ == "__main__":
     main()

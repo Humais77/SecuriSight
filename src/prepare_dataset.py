@@ -1,694 +1,463 @@
+
 from __future__ import annotations
 
 import argparse
 import csv
 import hashlib
 import json
+import os
 import random
 import shutil
-import sys
+import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from itertools import repeat
+from PIL import Image, ImageFile
 
-from PIL import Image, ImageFile, UnidentifiedImageError
+ImageFile.LOAD_TRUNCATED_IMAGES = False
 
-ImageFile.LOAD_TRUNCATED_IMAGES = True
-
-SUPPORTED_EXTENSIONS = {
+EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp",
     ".bmp", ".tif", ".tiff"
 }
 
-LABEL_MAP = {
-    "real": "real",
-    "genuine": "real",
-    "authentic": "real",
-    "0": "real",
-    "ai_generated": "ai_generated",
-    "ai-generated": "ai_generated",
-    "ai generated": "ai_generated",
-    "fake": "ai_generated",
-    "synthetic": "ai_generated",
-    "1": "ai_generated",
-}
-
-SPLITS = ("train", "val", "test")
+LABELS = ("real", "ai_generated")
 
 
-def normalize_label(value: str) -> str | None:
-    return LABEL_MAP.get(value.strip().lower())
+def inspect_image(path_text: str, verify: bool = False):
+    """Inspect an image using a worker thread."""
+    path = Path(path_text)
+
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            image_format = image.format or path.suffix.lower().lstrip(".")
+
+            if width < 1 or height < 1:
+                raise ValueError("Invalid image dimensions")
+
+            if verify:
+                image.verify()
+
+        return (
+            path_text, True, "", width, height, image_format
+        )
+
+    except Exception as exc:
+        return (
+            path_text,
+            False,
+            f"{type(exc).__name__}: {exc}",
+            "",
+            "",
+            ""
+        )
 
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
 
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
 
     return digest.hexdigest()
 
 
-def image_files(roots: list[Path]) -> list[Path]:
-    """Index supported images recursively from the supplied source folders."""
-    found: list[Path] = []
-    seen_paths: set[str] = set()
+def discover_images(folder: Path):
+    """Fast recursive directory scan using os.walk."""
+    discovered = []
 
-    for root in roots:
-        if not root.exists():
-            print(
-                f"WARNING: Source directory does not exist: {root}",
-                file=sys.stderr
-            )
-            continue
+    for root, _, filenames in os.walk(folder):
+        for filename in filenames:
+            path = Path(root) / filename
 
-        for path in root.rglob("*"):
-            if not path.is_file():
-                continue
+            if path.suffix.lower() in EXTENSIONS:
+                discovered.append(str(path.resolve()))
 
-            if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                continue
-
-            resolved = path.resolve()
-            key = str(resolved).lower()
-
-            if key not in seen_paths:
-                found.append(resolved)
-                seen_paths.add(key)
-
-    return sorted(found, key=lambda p: str(p).lower())
+    discovered.sort(key=str.casefold)
+    return discovered
 
 
-def read_label_csv(
-    csv_path: Path,
-    filename_col: str,
-    label_col: str,
-    path_col: str = "path",
-) -> tuple[list[dict], list[dict], bool]:
-    """
-    Read either:
-      Old format: filename,label
-      New format: filename,label,path
-
-    Returns:
-      records, errors, has_path_column
-    """
-    records: list[dict] = []
-    errors: list[dict] = []
-
-    with csv_path.open(
-        "r",
-        newline="",
-        encoding="utf-8-sig"
-    ) as handle:
-        reader = csv.DictReader(handle)
-
-        if not reader.fieldnames:
-            raise ValueError(f"CSV is empty or has no header: {csv_path}")
-
-        columns = {
-            name.strip().lower(): name
-            for name in reader.fieldnames
-            if name
-        }
-
-        filename_key = filename_col.strip().lower()
-        label_key = label_col.strip().lower()
-        path_key = path_col.strip().lower()
-
-        if filename_key not in columns:
-            raise ValueError(
-                f"Missing '{filename_col}' column in {csv_path}. "
-                f"Available columns: {reader.fieldnames}"
-            )
-
-        if label_key not in columns:
-            raise ValueError(
-                f"Missing '{label_col}' column in {csv_path}. "
-                f"Available columns: {reader.fieldnames}"
-            )
-
-        has_path_column = path_key in columns
-
-        for row_number, row in enumerate(reader, start=2):
-            filename = (
-                row.get(columns[filename_key]) or ""
-            ).strip()
-
-            raw_label = (
-                row.get(columns[label_key]) or ""
-            ).strip()
-
-            raw_path = ""
-
-            if has_path_column:
-                raw_path = (
-                    row.get(columns[path_key]) or ""
-                ).strip()
-
-            label = normalize_label(raw_label)
-
-            if not filename or label is None:
-                errors.append({
-                    "csv": str(csv_path),
-                    "row": row_number,
-                    "filename": filename,
-                    "label": raw_label,
-                    "reason": "Missing filename or invalid label",
-                })
-                continue
-
-            image_path = None
-
-            if raw_path:
-                image_path = Path(raw_path).expanduser()
-
-                if not image_path.is_absolute():
-                    # First try a path relative to the CSV file.
-                    csv_relative_path = (
-                        csv_path.parent / image_path
-                    )
-
-                    if csv_relative_path.is_file():
-                        image_path = csv_relative_path
-                    else:
-                        image_path = Path.cwd() / image_path
-
-                image_path = image_path.resolve()
-
-                if not image_path.is_file():
-                    errors.append({
-                        "csv": str(csv_path),
-                        "row": row_number,
-                        "filename": filename,
-                        "path": raw_path,
-                        "reason": "Image file not found",
-                    })
-                    continue
-
-            records.append({
-                "path": image_path,
-                "filename": filename,
-                "label": label,
-                "csv": str(csv_path),
-                "csv_row": row_number,
-            })
-
-    return records, errors, has_path_column
-
-
-def split_groups(
-    groups_by_label: dict[str, list[dict]],
-    seed: int,
-    train_ratio: float,
-    val_ratio: float,
-    test_ratio: float,
-) -> list[dict]:
-
-    total_ratio = train_ratio + val_ratio + test_ratio
-
-    if abs(total_ratio - 1.0) > 1e-6:
-        raise ValueError(
-            "Train, validation and test ratios must add up to 1.0."
-        )
-
-    if min(train_ratio, val_ratio, test_ratio) < 0:
-        raise ValueError("Split ratios cannot be negative.")
-
-    output: list[dict] = []
-    rng = random.Random(seed)
-
-    for label, original_groups in groups_by_label.items():
-        groups = list(original_groups)
-        rng.shuffle(groups)
-
-        n = len(groups)
-
-        n_train = int(n * train_ratio)
-        n_val = int(n * val_ratio)
-
-        # Ensure all three splits receive at least one group
-        # when there are at least three unique groups.
-        if n >= 3:
-            n_train = max(1, min(n - 2, n_train))
-            n_val = max(1, min(n - n_train - 1, n_val))
-
-        elif n == 2:
-            n_train = 1
-            n_val = 1
-
-        elif n == 1:
-            n_train = 1
-            n_val = 0
-
-        assignments = (
-            ["train"] * n_train
-            + ["val"] * n_val
-            + ["test"] * max(0, n - n_train - n_val)
-        )
-
-        for group, split in zip(groups, assignments):
-            for item in group["items"]:
-                item["split"] = split
-
-            output.append(group)
-
-    return output
-
-
-def main() -> None:
+def main():
     parser = argparse.ArgumentParser(
-        description=(
-            "Prepare a real-vs-AI image dataset using old filename-only "
-            "CSVs or new CSVs containing full image paths."
-        )
+        description="Fast image inventory and dataset manifest preparation."
     )
 
-    parser.add_argument(
-        "--csv",
-        required=True,
-        action="append",
-        type=Path,
-        help=(
-            "CSV file. Repeat this argument to combine multiple CSVs, "
-            "for example an old CSV and a new CSV."
-        ),
-    )
-
-    parser.add_argument(
-        "--images-dir",
-        action="append",
-        type=Path,
-        default=[],
-        help=(
-            "Image root directory for old filename-only CSVs. "
-            "Repeat to include multiple directories."
-        ),
-    )
-
+    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("data/processed"),
+        default=Path("data/manifest_dataset")
     )
-
-    parser.add_argument("--filename-col", default="filename")
-    parser.add_argument("--label-col", default="label")
-    parser.add_argument("--path-col", default="path")
-
     parser.add_argument("--train", type=float, default=0.70)
     parser.add_argument("--val", type=float, default=0.15)
     parser.add_argument("--test", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--workers", type=int, default=8)
+
+    parser.add_argument(
+        "--verify-images",
+        action="store_true",
+        help="Fully decode/verify every image. Slower."
+    )
+
+    parser.add_argument(
+        "--deduplicate-exact",
+        action="store_true",
+        help="Calculate SHA256 and keep exact duplicates in the same split."
+    )
 
     parser.add_argument(
         "--clean",
         action="store_true",
-        help="Delete the output directory before writing the new dataset.",
+        help="Delete only the output directory before preparation."
+    )
+
+    parser.add_argument(
+        "--labels-output",
+        type=Path,
+        default=None,
+        help="Optional labels CSV path. Default: data/labels.csv."
     )
 
     args = parser.parse_args()
 
-    csv_paths = [p.expanduser().resolve() for p in args.csv]
-    roots = [p.expanduser().resolve() for p in args.images_dir]
-    output_dir = args.output_dir.expanduser().resolve()
+    if (
+        min(args.train, args.val, args.test) <= 0
+        or abs(args.train + args.val + args.test - 1) > 1e-6
+    ):
+        parser.error("Train, validation and test ratios must sum to 1.")
 
-    for csv_path in csv_paths:
-        if not csv_path.is_file():
-            raise FileNotFoundError(
-                f"CSV file not found: {csv_path}"
-            )
+    if args.workers < 1:
+        parser.error("--workers must be at least 1.")
 
-    # Read all CSV files. This supports combining your previous
-    # filename-only CSV with a new full-path CSV.
-    all_records: list[dict] = []
-    csv_errors: list[dict] = []
-    legacy_records: list[dict] = []
+    started = time.time()
 
-    for csv_path in csv_paths:
-        records, errors, has_path_column = read_label_csv(
-            csv_path=csv_path,
-            filename_col=args.filename_col,
-            label_col=args.label_col,
-            path_col=args.path_col,
-        )
+    raw = args.raw_dir.expanduser().resolve()
+    output = args.output_dir.expanduser().resolve()
 
-        all_records.extend(records)
-        csv_errors.extend(errors)
+    labels_path = (
+        args.labels_output.expanduser().resolve()
+        if args.labels_output
+        else output.parent / "labels.csv"
+    )
 
-        if not has_path_column:
-            legacy_records.extend(records)
+    if not raw.is_dir():
+        raise FileNotFoundError(f"Raw dataset folder not found: {raw}")
 
-    print(f"CSV files loaded: {len(csv_paths)}")
-    print(f"Valid CSV records: {len(all_records)}")
+    class_dirs = {
+        folder.name.lower(): folder
+        for folder in raw.iterdir()
+        if folder.is_dir()
+    }
 
-    if csv_errors:
-        print(f"CSV warnings/errors: {len(csv_errors)}")
-
-        for error in csv_errors[:30]:
-            print("WARNING:", error)
-
-    if not all_records:
-        raise RuntimeError(
-            "No valid records were found in the supplied CSV files."
-        )
-
-    # Only index folders when at least one CSV uses the old format.
-    indexed_files: list[Path] = []
-
-    if legacy_records:
-        if not roots:
-            raise ValueError(
-                "At least one --images-dir is required because "
-                "a CSV does not contain a path column."
-            )
-
-        indexed_files = image_files(roots)
-
-        print(
-            f"Indexed {len(indexed_files)} images across "
-            f"{len(roots)} source folder(s)."
-        )
-
-    # Build filename and stem indexes for legacy CSV records.
-    matched_by_name: dict[str, list[Path]] = defaultdict(list)
-    matched_by_stem: dict[str, list[Path]] = defaultdict(list)
-
-    for path in indexed_files:
-        matched_by_name[path.name.lower()].append(path)
-        matched_by_stem[path.stem.lower()].append(path)
-
-    matches: list[dict] = []
-    missing: list[dict] = []
-    ambiguous_matches: list[dict] = []
-
-    for item in all_records:
-        # New CSV: use the exact path. No basename matching.
-        if item["path"] is not None:
-            matches.append({
-                "path": item["path"],
-                "label": item["label"],
-                "csv_filename": item["filename"],
-                "csv": item["csv"],
-                "csv_row": item["csv_row"],
-            })
-            continue
-
-        # Old CSV: search by filename or, if extension is missing, stem.
-        filename = item["filename"].strip()
-        filename_key = filename.lower()
-
-        candidates = matched_by_name.get(filename_key, [])
-
-        if not candidates and Path(filename).suffix == "":
-            candidates = matched_by_stem.get(filename_key, [])
-
-        candidates = sorted(
-            {p.resolve() for p in candidates},
-            key=lambda p: str(p).lower(),
-        )
-
-        if not candidates:
-            missing.append({
-                "csv": item["csv"],
-                "row": item["csv_row"],
-                "filename": filename,
-            })
-            continue
-
-        if len(candidates) > 1:
-            ambiguous_matches.append({
-                "filename": filename,
-                "candidate_paths": [str(p) for p in candidates],
-                "csv": item["csv"],
-                "row": item["csv_row"],
-            })
-
-        for path in candidates:
-            matches.append({
-                "path": path,
-                "label": item["label"],
-                "csv_filename": filename,
-                "csv": item["csv"],
-                "csv_row": item["csv_row"],
-            })
-
-    if not matches:
-        raise RuntimeError(
-            "No image paths could be matched. Check your CSV paths "
-            "and --images-dir arguments."
-        )
-
-    print(f"Matched image paths: {len(matches)}")
+    missing = [label for label in LABELS if label not in class_dirs]
 
     if missing:
-        print(f"Missing old-CSV filenames: {len(missing)}")
-
-    if ambiguous_matches:
-        print(
-            f"WARNING: {len(ambiguous_matches)} old-CSV filenames "
-            "matched multiple image paths."
-        )
-        print(
-            "All matching paths will be included. Check these entries "
-            "in dataset_report.json."
+        raise FileNotFoundError(
+            f"Missing class folders under {raw}: {missing}"
         )
 
-    # Validate images and group byte-identical files by SHA256.
-    hash_groups: dict[str, dict] = {}
-    unreadable: list[dict] = []
+    if args.clean and output.exists():
+        shutil.rmtree(output)
 
-    for item in matches:
-        path = item["path"]
+    output.mkdir(parents=True, exist_ok=True)
+    labels_path.parent.mkdir(parents=True, exist_ok=True)
 
-        try:
-            with Image.open(path) as image:
-                image.verify()
+    # 1. Discover files.
+    paths_by_label = {}
 
-            content_hash = sha256_file(path)
+    print("\nScanning dataset folders...")
 
-        except (
-            OSError,
-            UnidentifiedImageError,
-            ValueError,
-        ) as exc:
-            unreadable.append({
-                "path": str(path),
-                "error": str(exc),
-            })
-            continue
+    for label in LABELS:
+        paths = discover_images(class_dirs[label])
+        paths_by_label[label] = paths
 
-        if content_hash not in hash_groups:
-            hash_groups[content_hash] = {
-                "hash": content_hash,
-                "label": item["label"],
-                "items": [],
-            }
+        print(f"{label}: {len(paths):,} discovered")
 
-        elif hash_groups[content_hash]["label"] != item["label"]:
-            raise RuntimeError(
-                "The same byte-identical image has conflicting labels.\n"
-                f"Existing label: {hash_groups[content_hash]['label']}\n"
-                f"Conflicting file: {path}\n"
-                "Correct the CSV labels before training."
-            )
+    total_discovered = sum(len(v) for v in paths_by_label.values())
 
-        hash_groups[content_hash]["items"].append({
-            "path": path,
-            "label": item["label"],
-            "csv_filename": item["csv_filename"],
-            "csv": item["csv"],
-            "csv_row": item["csv_row"],
-            "hash": content_hash,
-        })
+    if total_discovered == 0:
+        raise RuntimeError("No supported image files found.")
 
-    groups_by_label: dict[str, list[dict]] = {
-        "real": [],
-        "ai_generated": [],
-    }
+    
+    # 2. Inspect files and write labels.csv progressively.
+    valid_by_label = {label: [] for label in LABELS}
+    invalid_rows = []
+    inspected_count = 0
 
-    for group in hash_groups.values():
-        groups_by_label[group["label"]].append(group)
-
-    print("\nUnique image contents by class:")
-
-    for label, groups in groups_by_label.items():
-        print(f"{label}: {len(groups)}")
-
-    if not groups_by_label["real"] or not groups_by_label["ai_generated"]:
-        raise RuntimeError(
-            "Both classes must contain at least one valid unique image."
-        )
-
-    assigned_groups = split_groups(
-        groups_by_label=groups_by_label,
-        seed=args.seed,
-        train_ratio=args.train,
-        val_ratio=args.val,
-        test_ratio=args.test,
+    print(
+        f"\nInspecting {total_discovered:,} images "
+        f"with {args.workers} worker threads..."
     )
 
-    # Clean only the selected output directory.
-    if args.clean and output_dir.exists():
-        shutil.rmtree(output_dir)
+    with labels_path.open(
+        "w", newline="", encoding="utf-8-sig"
+    ) as labels_file:
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+        label_writer = csv.DictWriter(
+            labels_file,
+            fieldnames=[
+                "path",
+                "label",
+                "source_dataset",
+                "status",
+                "error",
+                "width",
+                "height",
+                "format"
+            ]
+        )
 
-    manifest: list[dict] = []
+        label_writer.writeheader()
+
+        with ThreadPoolExecutor(max_workers=args.workers) as executor:
+
+            for label in LABELS:
+                paths = paths_by_label[label]
+
+                # Process every batch.
+                for batch_start in range(0, len(paths), 1000):
+
+                    batch = paths[batch_start:batch_start + 1000]
+
+                    results = executor.map(
+                        inspect_image,
+                        batch,
+                        repeat(args.verify_images)
+                    )
+
+                    # IMPORTANT: Process each batch before moving
+                    # to the next batch.
+                    for result in results:
+
+                        (
+                            path_text,
+                            valid,
+                            error,
+                            width,
+                            height,
+                            image_format
+                        ) = result
+
+                        inspected_count += 1
+
+                        if valid:
+                            valid_by_label[label].append(path_text)
+                            status = "valid"
+                        else:
+                            status = "invalid"
+
+                            invalid_rows.append({
+                                "path": path_text,
+                                "error": error
+                            })
+
+                        label_writer.writerow({
+                            "path": path_text,
+                            "label": label,
+                            "source_dataset": Path(path_text).parent.name,
+                            "status": status,
+                            "error": error,
+                            "width": width,
+                            "height": height,
+                            "format": image_format
+                        })
+
+                    if inspected_count % 5000 < len(batch):
+                        print(
+                            f"Inspected {inspected_count:,}/"
+                            f"{total_discovered:,}"
+                        )
+
+
+    valid_total = sum(len(v) for v in valid_by_label.values())
+
+    print("\nInspection completed.")
+    print(f"Valid images: {valid_total:,}")
+    print(f"Invalid images: {len(invalid_rows):,}")
+    print(f"Labels CSV: {labels_path}")
+
+    # 3. Optional exact duplicate hashing.
+    hashes = {}
+
+    if args.deduplicate_exact:
+        print("\nCalculating SHA256 hashes. This may take time...")
+
+        for label in LABELS:
+            for path_text in valid_by_label[label]:
+                hashes[path_text] = sha256_file(Path(path_text))
+
+            print(f"Hashed {label}: {len(valid_by_label[label]):,}")
+
+    # 4. Create class-wise splits.
+    rng = random.Random(args.seed)
+    assignments = {}
+    duplicate_hash_split_check = defaultdict(set)
 
     counts = {
-        split: {
-            "real": 0,
-            "ai_generated": 0,
-        }
-        for split in SPLITS
+        split: {label: 0 for label in LABELS}
+        for split in ("train", "val", "test")
     }
 
-    duplicate_files_skipped = 0
+    for label in LABELS:
+        label_paths = valid_by_label[label]
 
-    for group in assigned_groups:
-        if not group["items"]:
-            continue
+        if args.deduplicate_exact:
+            groups = defaultdict(list)
 
-        split = group["items"][0]["split"]
+            for path_text in label_paths:
+                groups[hashes[path_text]].append(path_text)
 
-        # One representative is copied for each exact-content group.
-        representative = sorted(
-            group["items"],
-            key=lambda x: str(x["path"]).lower(),
-        )[0]
+            units = list(groups.values())
+        else:
+            units = [[path_text] for path_text in label_paths]
 
-        content_hash = group["hash"]
-        label = group["label"]
-        source = representative["path"]
+        rng.shuffle(units)
 
-        output_name = (
-            f"{content_hash[:12]}_"
-            f"{source.stem}{source.suffix.lower()}"
+        n = len(units)
+
+        if n < 3:
+            raise RuntimeError(
+                f"Class {label} has fewer than 3 valid split units."
+            )
+
+        n_train = int(n * args.train)
+        n_val = int(n * args.val)
+
+        n_train = max(1, min(n_train, n - 2))
+        n_val = max(1, min(n_val, n - n_train - 1))
+
+        split_units = (
+            [("train", unit) for unit in units[:n_train]]
+            + [
+                ("val", unit)
+                for unit in units[n_train:n_train + n_val]
+            ]
+            + [
+                ("test", unit)
+                for unit in units[n_train + n_val:]
+            ]
         )
 
-        destination = (
-            output_dir / split / label / output_name
-        )
+        for split, unit in split_units:
+            for path_text in unit:
+                assignments[path_text] = (split, label)
+                counts[split][label] += 1
 
-        destination.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+                if args.deduplicate_exact:
+                    duplicate_hash_split_check[
+                        hashes[path_text]
+                    ].add(split)
 
-        shutil.copy2(source, destination)
-
-        counts[split][label] += 1
-
-        duplicate_files_skipped += max(
-            0,
-            len(group["items"]) - 1,
-        )
-
-        manifest.append({
-            "split": split,
-            "label": label.upper(),
-            "source_path": str(source),
-            "output_path": str(destination),
-            "source_filename": source.name,
-            "sha256": content_hash,
-            "duplicate_paths_for_same_content": [
-                str(x["path"])
-                for x in group["items"]
-            ],
-        })
-
-    report = {
-        "csv_files": [str(p) for p in csv_paths],
-        "source_roots": [str(p) for p in roots],
-        "output_dir": str(output_dir),
-        "seed": args.seed,
-        "ratios": {
-            "train": args.train,
-            "val": args.val,
-            "test": args.test,
-        },
-        "matched_file_paths": len(matches),
-        "unique_image_contents_written": len(manifest),
-        "exact_duplicate_file_paths_not_copied": duplicate_files_skipped,
-        "missing_old_csv_filenames": missing,
-        "ambiguous_old_csv_matches": ambiguous_matches,
-        "csv_errors": csv_errors,
-        "unreadable_images": unreadable,
-        "counts": counts,
-        "manifest": manifest,
-    }
-
-    report_path = output_dir / "dataset_report.json"
-
-    report_path.write_text(
-        json.dumps(report, indent=2),
-        encoding="utf-8",
-    )
-
-    manifest_path = output_dir / "manifest.csv"
-
-    with manifest_path.open(
-        "w",
-        newline="",
-        encoding="utf-8",
-    ) as handle:
-        fieldnames = [
-            "split",
-            "label",
-            "source_path",
-            "output_path",
-            "source_filename",
-            "sha256",
+    if args.deduplicate_exact:
+        leakage = [
+            key
+            for key, splits in duplicate_hash_split_check.items()
+            if len(splits) > 1
         ]
 
+        if leakage:
+            raise RuntimeError(
+                f"Exact duplicate leakage found: {len(leakage)} groups."
+            )
+
+    # 5. Write manifest.
+    manifest_path = output / "manifest.csv"
+
+    with manifest_path.open(
+        "w", newline="", encoding="utf-8-sig"
+    ) as manifest_file:
+
         writer = csv.DictWriter(
-            handle,
-            fieldnames=fieldnames,
+            manifest_file,
+            fieldnames=[
+                "split",
+                "label",
+                "path",
+                "sha256",
+                "source_dataset"
+            ]
         )
 
         writer.writeheader()
 
-        for row in manifest:
-            writer.writerow({
-                key: row[key]
-                for key in fieldnames
-            })
+        for label in LABELS:
+            for path_text in valid_by_label[label]:
+                split, assigned_label = assignments[path_text]
 
-    total_written = sum(
-        sum(split_counts.values())
-        for split_counts in counts.values()
+                writer.writerow({
+                    "split": split,
+                    "label": assigned_label,
+                    "path": path_text,
+                    "sha256": hashes.get(path_text, ""),
+                    "source_dataset": Path(path_text).parent.name
+                })
+
+    # 6. Write invalid image report.
+    invalid_path = output / "invalid_images.csv"
+
+    with invalid_path.open(
+        "w", newline="", encoding="utf-8-sig"
+    ) as invalid_file:
+
+        writer = csv.DictWriter(
+            invalid_file,
+            fieldnames=["path", "error"]
+        )
+
+        writer.writeheader()
+        writer.writerows(invalid_rows)
+
+    # 7. Save report.
+    report = {
+        "raw_dir": str(raw),
+        "output_dir": str(output),
+        "labels_csv": str(labels_path),
+        "manifest": str(manifest_path),
+        "seed": args.seed,
+        "ratios": {
+            "train": args.train,
+            "val": args.val,
+            "test": args.test
+        },
+        "counts": counts,
+        "total_discovered": total_discovered,
+        "total_manifest_rows": len(assignments),
+        "invalid_images": len(invalid_rows),
+        "verify_images": args.verify_images,
+        "exact_deduplication_enabled": args.deduplicate_exact,
+        "exact_duplicate_leakage_groups": (
+            0 if args.deduplicate_exact else None
+        ),
+        "image_policy": (
+            "Readable low-quality images are retained. "
+            "No quality-based filtering."
+        ),
+        "storage_policy": (
+            "Original images are referenced by absolute paths. "
+            "No image copies are made."
+        ),
+        "elapsed_seconds": round(time.time() - started, 2)
+    }
+
+    report_path = output / "dataset_report.json"
+
+    report_path.write_text(
+        json.dumps(report, indent=2),
+        encoding="utf-8"
     )
 
-    print("\nDataset preparation complete.")
-    print(json.dumps({
-        "counts": counts,
-        "matched_file_paths": len(matches),
-        "unique_images_written": len(manifest),
-        "exact_duplicates_not_copied": duplicate_files_skipped,
-        "missing_old_csv_filenames": len(missing),
-        "ambiguous_old_csv_matches": len(ambiguous_matches),
-        "unreadable_images": len(unreadable),
-        "total_images_written": total_written,
-        "report": str(report_path),
-        "manifest": str(manifest_path),
-    }, indent=2))
-
-    if missing:
-        print("\nMissing filenames (first 20):")
-        for item in missing[:20]:
-            print(" -", item)
-
-    if unreadable:
-        print("\nUnreadable images (first 10):")
-        for item in unreadable[:10]:
-            print(" -", item["path"], "=>", item["error"])
-
-    if total_written < 3:
-        print(
-            "\nWARNING: Fewer than 3 unique images were prepared. "
-            "Your training and evaluation splits may be invalid."
-        )
+    print("\n========== PREPARATION COMPLETE ==========")
+    print(json.dumps(report, indent=2))
+    print("\nGenerated files:")
+    print(f"Labels:   {labels_path}")
+    print(f"Manifest: {manifest_path}")
+    print(f"Invalid:  {invalid_path}")
+    print(f"Report:   {report_path}")
+    print("\nNo image files were copied or moved.")
 
 
 if __name__ == "__main__":
