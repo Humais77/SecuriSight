@@ -502,14 +502,15 @@ footer {
 
   <div class="side-line"></div>
 
-  <div class="info">
-    <b>Backbone:</b> Vision Transformer (ViT)<br>
-    <b>Model 1:</b> Original ViT (v1)<br>
-    <b>Model 2:</b> Fine-tuned ViT (v2)<br>
-    <b>Model 3:</b> Compression-aware ViT<br>
-    <b>Framework:</b> PyTorch<br>
-    <b>Mode:</b> Local model inference
-  </div>
+ <div class="info">
+  <b>Backbone:</b> Vision Transformer (ViT)<br>
+  <b>Model 1:</b> Original ViT (v1)<br>
+  <b>Model 2:</b> Sequentially Trained ViT (v3)<br>
+  <b>Model 3:</b> Compression-aware ViT<br>
+  <b>Framework:</b> PyTorch<br>
+  <b>Training:</b> Sequential 6-batch fine-tuning<br>
+  <b>Mode:</b> Local model inference
+</div>
 </aside>
 
 <main>
@@ -519,12 +520,13 @@ footer {
     <span class="pill" id="connection">CHECKING MODELS...</span>
   </div>
 
-  <h1>SecuriSight Image Analysis</h1>
+ <h1>SecuriSight Image Analysis</h1>
 
-  <p class="subtitle">
-    Analyze images using three ViT models or evaluate their behaviour
-    under different JPEG compression levels.
-  </p>
+<p class="subtitle">
+  Compare the original ViT, the newly sequentially trained ViT,
+  and the compression-aware ViT. Evaluate image predictions and
+  model robustness under different JPEG compression levels.
+</p>
 
   <nav class="tabs">
     <button class="tab active" data-tab="single">
@@ -709,7 +711,7 @@ const MODEL_INFO = {
     name: "Original ViT (v1)"
   },
   finetuned: {
-    name: "Fine-tuned ViT (v2)"
+    name: "Sequentially Trained ViT (v3)"
   },
   compression: {
     name: "Compression-aware ViT"
